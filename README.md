@@ -1,1 +1,52 @@
-# display
+# Wireless HDMI over UDP (YUY2 → H.264)
+
+Ultra-low-latency C implementation for streaming an HDMI capture card (`YUY2`/`YUYV`) from an **Arduino UNO Q** (server) to a **Radxa** SBC (client) over Wi-Fi/Ethernet.
+
+## Architecture
+- **Capture (`server/v4l2_capture.c`)**: V4L2 `MMAP` triple-buffered capture (`V4L2_PIX_FMT_YUYV`).
+- **Color Conversion (`common/yuv_convert.c`)**: ARM64 NEON-accelerated `YUYV → NV12` (for `h264_v4l2m2m`) and `YUYV → I420` (for `libx264`), with scalar fallback.
+- **Encode (`server/server.c`)**: Uses hardware `h264_v4l2m2m` (auto-detected) or falls back to `libx264` (`ultrafast`, `zerolatency`, `repeat-headers=1`, zero B-frames).
+- **Transport (`common/protocol.h`)**: MTU-safe UDP chunking (1380B payload + 16B header) with zero-stall frame reassembly and keyframe resync on packet loss.
+- **Decode & Display (`client/client.c`)**: Low-delay `libavcodec` (`h264_v4l2m2m` or slice-threaded `h264`) rendered via `SDL2` (`IYUV`/`NV12` streaming texture, works on X11, Wayland, or headless `kmsdrm`).
+
+---
+
+## Build
+
+### 1. Server (Arduino UNO Q — Debian Linux)
+```bash
+sudo apt update
+sudo apt install -y build-essential pkg-config libavcodec-dev libavutil-dev v4l-utils
+make server
+```
+
+### 2. Client (Radxa — Debian/Armbian)
+```bash
+sudo apt update
+sudo apt install -y build-essential pkg-config libavcodec-dev libavutil-dev libswscale-dev libsdl2-dev
+make client
+```
+
+---
+
+## Run
+
+1. **Verify your HDMI capture card** on the Arduino UNO Q:
+   ```bash
+   v4l2-ctl --list-devices
+   v4l2-ctl -d /dev/video0 --list-formats-ext
+   ```
+2. **Start the client** on the Radxa:
+   ```bash
+   # Windowed (X11/Wayland)
+   ./whdmi_client -p 5004
+
+   # Fullscreen without X11/Wayland (direct KMS/DRM)
+   SDL_VIDEODRIVER=kmsdrm ./whdmi_client -p 5004 -F
+   ```
+3. **Start the server** on the Arduino UNO Q (replace `<RADXA_IP>`):
+   ```bash
+   ./whdmi_server -c <RADXA_IP> -p 5004 -d /dev/video0 -W 1280 -H 720 -f 30 -b 4000
+   ```
+   - Use `-e x264` or `-e v4l2` to force a specific encoder (default `-e auto` tries `h264_v4l2m2m` first).
+   - Use `-d sw` or `-d v4l2` on the client to force a specific decoder.
