@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Configure Arduino UNO Q as a Wi-Fi Router / Access Point for Wireless HDMI
+# Usage: sudo ./scripts/setup_ap.sh [SSID] [PASSWORD] [WIFI_IFACE]
+
+SSID="${1:-WirelessHDMI}"
+PASS="${2:-whdmi1234}"
+IFACE="${3:-$(nmcli -t -f DEVICE,TYPE dev | awk -F: '$2=="wifi"{print $1; exit}')}"
+CON_NAME="whdmi-ap"
+
+if [[ -z "${IFACE}" ]]; then
+    echo "Error: no Wi-Fi interface found. Pass it as 3rd argument." >&2
+    exit 1
+fi
+
+echo "Setting up AP '${SSID}' on interface '${IFACE}' (gateway 192.168.50.1/24)..."
+
+# Remove existing profile if present
+nmcli con delete "${CON_NAME}" >/dev/null 2>&1 || true
+
+# Create persistent AP with built-in DHCP server (ipv4.method shared)
+nmcli con add type wifi ifname "${IFACE}" con-name "${CON_NAME}" \
+    autoconnect yes ssid "${SSID}"
+nmcli con modify "${CON_NAME}" \
+    802-11-wireless.mode ap \
+    802-11-wireless.band bg \
+    wifi-sec.key-mgmt wpa-psk \
+    wifi-sec.psk "${PASS}" \
+    ipv4.method shared \
+    ipv4.addresses 192.168.50.1/24 \
+    ipv6.method ignore
+
+nmcli con up "${CON_NAME}"
+
+# Disable Wi-Fi power saving for minimal latency
+iw dev "${IFACE}" set power_save off >/dev/null 2>&1 || true
+
+echo "AP '${SSID}' is up. Start the server with: ./whdmi_server"

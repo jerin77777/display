@@ -55,6 +55,9 @@ static int open_udp_receiver(uint16_t port)
     int reuse = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
+    int bcast = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
+
     int rcvbuf = 2 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
@@ -258,10 +261,18 @@ static reasm_slot_t *find_or_alloc_slot(reasm_slot_t slots[REASM_SLOTS], uint32_
     return &slots[idx];
 }
 
+static void send_hello(int sock, const struct sockaddr_in *dst)
+{
+    whdmi_pkt_hdr_t hdr;
+    whdmi_hdr_pack(&hdr, 0, 0, 1, 0, WHDMI_FLAG_HELLO);
+    sendto(sock, &hdr, sizeof(hdr), 0, (const struct sockaddr *)dst, sizeof(*dst));
+}
+
 static void print_usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s [options]\n"
+            "  -s <ip>       Server IP (optional; broadcasts discovery if omitted)\n"
             "  -p <port>     UDP listen port (default: %d)\n"
             "  -d <dec>      Decoder: auto | v4l2 | sw (default: auto)\n"
             "  -F            Start in fullscreen mode\n"
@@ -271,14 +282,16 @@ static void print_usage(const char *prog)
 
 int main(int argc, char **argv)
 {
-    uint16_t port      = WHDMI_DEFAULT_PORT;
-    const char *dec_mode = "auto";
-    int fullscreen     = 0;
-    int vsync          = 0;
+    const char *server_ip = NULL;
+    uint16_t port         = WHDMI_DEFAULT_PORT;
+    const char *dec_mode  = "auto";
+    int fullscreen        = 0;
+    int vsync             = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "p:d:FVh")) != -1) {
+    while ((opt = getopt(argc, argv, "s:p:d:FVh")) != -1) {
         switch (opt) {
+        case 's': server_ip  = optarg; break;
         case 'p': port       = (uint16_t)atoi(optarg); break;
         case 'd': dec_mode   = optarg; break;
         case 'F': fullscreen = 1; break;
@@ -324,16 +337,38 @@ int main(int argc, char **argv)
     AVFrame *frame = av_frame_alloc();
     uint8_t udp_buf[sizeof(whdmi_pkt_hdr_t) + WHDMI_MAX_PAYLOAD];
 
-    int has_synced        = 0;
-    int need_keyframe     = 1;
-    uint32_t last_frame   = 0;
-    uint64_t stat_t0      = now_ms();
-    uint64_t stat_frames  = 0;
-    uint64_t stat_dropped = 0;
+    struct sockaddr_in hello_dst;
+    memset(&hello_dst, 0, sizeof(hello_dst));
+    hello_dst.sin_family = AF_INET;
+    hello_dst.sin_port   = htons(port);
+    if (server_ip) {
+        if (inet_pton(AF_INET, server_ip, &hello_dst.sin_addr) != 1) {
+            fprintf(stderr, "Invalid server IP: %s\n", server_ip);
+            return 1;
+        }
+    } else {
+        hello_dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    }
 
-    fprintf(stderr, "client: listening on UDP port %u\n", port);
+    int has_synced         = 0;
+    int need_keyframe      = 1;
+    uint32_t last_frame    = 0;
+    uint64_t stat_t0       = now_ms();
+    uint64_t last_hello_ms = 0;
+    uint64_t stat_frames   = 0;
+    uint64_t stat_dropped  = 0;
+
+    fprintf(stderr, "client: listening on UDP port %u (%s discovery)\n",
+            port, server_ip ? server_ip : "broadcast");
 
     while (g_running) {
+        uint64_t now = now_ms();
+        uint64_t hello_interval = has_synced ? 2000 : 500;
+        if (now - last_hello_ms >= hello_interval) {
+            send_hello(sock, &hello_dst);
+            last_hello_ms = now;
+        }
+
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT ||
@@ -366,6 +401,9 @@ int main(int argc, char **argv)
             if (whdmi_hdr_unpack((const whdmi_pkt_hdr_t *)udp_buf,
                                  &fid, &cidx, &total, &plen, &flags) < 0) {
                 continue;
+            }
+            if (flags & WHDMI_FLAG_HELLO) {
+                continue; /* Ignore our own broadcast HELLO */
             }
             if ((size_t)n < sizeof(whdmi_pkt_hdr_t) + plen) continue;
 

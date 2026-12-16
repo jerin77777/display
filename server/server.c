@@ -32,7 +32,8 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
-static int open_udp_sender(const char *ip, uint16_t port)
+static int open_udp_socket(const char *ip, uint16_t port,
+                           struct sockaddr_in *client_addr, int *has_client)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -40,29 +41,80 @@ static int open_udp_sender(const char *ip, uint16_t port)
         return -1;
     }
 
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
     int sndbuf = 2 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
     int tos = IPTOS_LOWDELAY;
     setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port   = htons(port);
-    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
-        fprintf(stderr, "Invalid client IP: %s\n", ip);
-        close(fd);
-        return -1;
-    }
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("connect");
-        close(fd);
-        return -1;
+    memset(client_addr, 0, sizeof(*client_addr));
+    if (ip) {
+        client_addr->sin_family = AF_INET;
+        client_addr->sin_port   = htons(port);
+        if (inet_pton(AF_INET, ip, &client_addr->sin_addr) != 1) {
+            fprintf(stderr, "Invalid client IP: %s\n", ip);
+            close(fd);
+            return -1;
+        }
+        *has_client = 1;
+    } else {
+        struct sockaddr_in bind_addr;
+        memset(&bind_addr, 0, sizeof(bind_addr));
+        bind_addr.sin_family      = AF_INET;
+        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_addr.sin_port        = htons(port);
+        if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+            perror("bind");
+            close(fd);
+            return -1;
+        }
+        *has_client = 0;
     }
 
     return fd;
+}
+
+static void poll_client_hello(int sock, struct sockaddr_in *client_addr,
+                              int *has_client, uint64_t *last_hello_ms,
+                              int *force_idr)
+{
+    whdmi_pkt_hdr_t hdr;
+    struct sockaddr_in src;
+    socklen_t srclen = sizeof(src);
+
+    while (1) {
+        ssize_t n = recvfrom(sock, &hdr, sizeof(hdr), MSG_DONTWAIT,
+                             (struct sockaddr *)&src, &srclen);
+        if (n < 0) {
+            break;
+        }
+        if ((size_t)n < sizeof(hdr)) {
+            continue;
+        }
+
+        uint32_t fid;
+        uint16_t cidx, total, plen, flags;
+        if (whdmi_hdr_unpack(&hdr, &fid, &cidx, &total, &plen, &flags) == 0 &&
+            (flags & WHDMI_FLAG_HELLO)) {
+            int changed = (!*has_client ||
+                           src.sin_addr.s_addr != client_addr->sin_addr.s_addr ||
+                           src.sin_port != client_addr->sin_port);
+            *client_addr   = src;
+            *has_client    = 1;
+            *last_hello_ms = now_ms();
+            if (changed) {
+                char ipbuf[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
+                fprintf(stderr, "server: client registered %s:%u\n",
+                        ipbuf, ntohs(src.sin_port));
+                *force_idr = 1;
+            }
+        }
+        srclen = sizeof(src);
+    }
 }
 
 static AVCodecContext *open_h264_encoder(const char *mode, int width, int height,
@@ -123,8 +175,9 @@ static AVCodecContext *open_h264_encoder(const char *mode, int width, int height
     return NULL;
 }
 
-static int send_frame_udp(int sock, uint32_t frame_id,
-                          const uint8_t *data, size_t len, int is_key)
+static int send_frame_udp(int sock, const struct sockaddr_in *dst,
+                          uint32_t frame_id, const uint8_t *data,
+                          size_t len, int is_key)
 {
     if (len == 0) return 0;
 
@@ -149,9 +202,10 @@ static int send_frame_udp(int sock, uint32_t frame_id,
                        total_chunks, (uint16_t)chunk_len, flags);
         memcpy(pkt + sizeof(whdmi_pkt_hdr_t), data + offset, chunk_len);
 
-        ssize_t sent = send(sock, pkt, sizeof(whdmi_pkt_hdr_t) + chunk_len, 0);
+        ssize_t sent = sendto(sock, pkt, sizeof(whdmi_pkt_hdr_t) + chunk_len, 0,
+                              (const struct sockaddr *)dst, sizeof(*dst));
         if (sent < 0 && errno != EAGAIN && errno != ENOBUFS) {
-            perror("send");
+            perror("sendto");
             return -1;
         }
         offset += chunk_len;
@@ -162,8 +216,8 @@ static int send_frame_udp(int sock, uint32_t frame_id,
 static void print_usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s -c <client_ip> [options]\n"
-            "  -c <ip>       Client IP address (required)\n"
+            "Usage: %s [options]\n"
+            "  -c <ip>       Client IP address (optional; auto-discovers if omitted)\n"
             "  -p <port>     UDP port (default: %d)\n"
             "  -d <dev>      V4L2 device (default: /dev/video0)\n"
             "  -W <width>    Capture width (default: 1280)\n"
@@ -202,11 +256,6 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!client_ip) {
-        print_usage(argv[0]);
-        return 1;
-    }
-
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
@@ -215,7 +264,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    int sock = open_udp_sender(client_ip, port);
+    struct sockaddr_in client_addr;
+    int has_client = 0;
+    int sock = open_udp_socket(client_ip, port, &client_addr, &has_client);
     if (sock < 0) {
         v4l2_cap_close(&cap);
         return 1;
@@ -254,15 +305,30 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    uint32_t frame_id    = 0;
-    int64_t pts          = 0;
-    uint64_t stat_t0     = now_ms();
-    uint64_t stat_frames = 0;
-    uint64_t stat_bytes  = 0;
+    uint32_t frame_id      = 0;
+    int64_t pts            = 0;
+    uint64_t stat_t0       = now_ms();
+    uint64_t last_hello_ms = stat_t0;
+    uint64_t stat_frames   = 0;
+    uint64_t stat_bytes    = 0;
+    int force_idr          = 0;
 
-    fprintf(stderr, "server: streaming %s -> %s:%u\n", dev, client_ip, port);
+    if (client_ip) {
+        fprintf(stderr, "server: streaming %s -> %s:%u\n", dev, client_ip, port);
+    } else {
+        fprintf(stderr, "server: waiting for client discovery on UDP port %u...\n", port);
+    }
 
     while (g_running) {
+        if (!client_ip) {
+            poll_client_hello(sock, &client_addr, &has_client,
+                              &last_hello_ms, &force_idr);
+            if (has_client && (now_ms() - last_hello_ms > 10000)) {
+                fprintf(stderr, "server: client timed out, waiting for client...\n");
+                has_client = 0;
+            }
+        }
+
         const uint8_t *yuyv = NULL;
         size_t yuyv_len     = 0;
         uint32_t buf_idx    = 0;
@@ -270,6 +336,11 @@ int main(int argc, char **argv)
         int r = v4l2_cap_dequeue(&cap, &yuyv, &yuyv_len, &buf_idx, 200);
         if (r < 0) break;
         if (r == 0) continue;
+
+        if (!has_client) {
+            v4l2_cap_requeue(&cap, buf_idx);
+            continue;
+        }
 
         if (av_frame_make_writable(frame) < 0) {
             v4l2_cap_requeue(&cap, buf_idx);
@@ -293,13 +364,16 @@ int main(int argc, char **argv)
         v4l2_cap_requeue(&cap, buf_idx);
 
         frame->pts = pts++;
+        frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        force_idr = 0;
         if (avcodec_send_frame(enc, frame) < 0) {
             continue;
         }
 
         while (avcodec_receive_packet(enc, pkt) == 0) {
             int is_key = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
-            send_frame_udp(sock, frame_id++, pkt->data, (size_t)pkt->size, is_key);
+            send_frame_udp(sock, &client_addr, frame_id++,
+                           pkt->data, (size_t)pkt->size, is_key);
             stat_frames++;
             stat_bytes += (uint64_t)pkt->size;
             av_packet_unref(pkt);

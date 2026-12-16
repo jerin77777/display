@@ -10,6 +10,7 @@
 #define WHDMI_MAX_PAYLOAD  1380u    /* Safe under 1500B MTU (no IP fragmentation) */
 #define WHDMI_MAX_CHUNKS   1024u    /* Max ~1.4 MB per compressed frame */
 #define WHDMI_FLAG_KEY     (1u << 0)
+#define WHDMI_FLAG_HELLO   (1u << 1)
 
 /* 16-byte network header (all multi-byte fields in network byte order) */
 typedef struct __attribute__((packed)) {

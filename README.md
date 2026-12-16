@@ -36,17 +36,29 @@ make client
    v4l2-ctl --list-devices
    v4l2-ctl -d /dev/video0 --list-formats-ext
    ```
-2. **Start the client** on the Radxa:
+2. **Set up Arduino UNO Q as Wi-Fi Router (AP mode)** (one-time setup):
+   ```bash
+   chmod +x scripts/setup_ap.sh
+   sudo ./scripts/setup_ap.sh WirelessHDMI whdmi1234
+   ```
+   And connect the **Radxa** to that Wi-Fi network (one-time setup; auto-reconnects on boot):
+   ```bash
+   chmod +x scripts/connect_radxa.sh
+   sudo ./scripts/connect_radxa.sh WirelessHDMI whdmi1234
+   ```
+3. **Start the server** on the Arduino UNO Q (**no IP needed**):
+   ```bash
+   ./whdmi_server -d /dev/video0 -W 1280 -H 720 -f 30 -b 4000
+   ```
+4. **Start the client** on the Radxa (**no IP needed**):
    ```bash
    # Windowed (X11/Wayland)
-   ./whdmi_client -p 5004
+   ./whdmi_client
 
    # Fullscreen without X11/Wayland (direct KMS/DRM)
-   SDL_VIDEODRIVER=kmsdrm ./whdmi_client -p 5004 -F
+   SDL_VIDEODRIVER=kmsdrm ./whdmi_client -F
    ```
-3. **Start the server** on the Arduino UNO Q (replace `<RADXA_IP>`):
-   ```bash
-   ./whdmi_server -c <RADXA_IP> -p 5004 -d /dev/video0 -W 1280 -H 720 -f 30 -b 4000
-   ```
-   - Use `-e x264` or `-e v4l2` to force a specific encoder (default `-e auto` tries `h264_v4l2m2m` first).
+   - The client automatically discovers the server via UDP broadcast (`WHDMI_FLAG_HELLO`) and the server immediately locks onto the client's IP and sends a keyframe.
+   - You can still pass `-c <RADXA_IP>` to `whdmi_server` or `-s <SERVER_IP>` to `whdmi_client` if needed on networks that block UDP broadcast.
+   - Use `-e x264` or `-e v4l2` on the server to force a specific encoder (default `-e auto` tries `h264_v4l2m2m` first).
    - Use `-d sw` or `-d v4l2` on the client to force a specific decoder.
