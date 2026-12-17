@@ -20,9 +20,66 @@ static int xioctl(int fd, unsigned long req, void *arg)
     return r;
 }
 
+static uint32_t get_device_caps(const struct v4l2_capability *vcap)
+{
+    return (vcap->capabilities & V4L2_CAP_DEVICE_CAPS)
+               ? vcap->device_caps
+               : vcap->capabilities;
+}
+
+static int supports_yuyv_capture(int fd)
+{
+    struct v4l2_capability vcap;
+    if (xioctl(fd, VIDIOC_QUERYCAP, &vcap) < 0) {
+        return 0;
+    }
+    uint32_t caps = get_device_caps(&vcap);
+    if (!(caps & V4L2_CAP_VIDEO_CAPTURE) || !(caps & V4L2_CAP_STREAMING)) {
+        return 0;
+    }
+
+    struct v4l2_fmtdesc fmtdesc;
+    memset(&fmtdesc, 0, sizeof(fmtdesc));
+    fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    while (xioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) == 0) {
+        if (fmtdesc.pixelformat == V4L2_PIX_FMT_YUYV) {
+            return 1;
+        }
+        fmtdesc.index++;
+    }
+    return 0;
+}
+
+static int find_capture_device(char *out_dev, size_t out_size)
+{
+    for (int i = 0; i < 64; i++) {
+        snprintf(out_dev, out_size, "/dev/video%d", i);
+        int fd = open(out_dev, O_RDWR | O_NONBLOCK);
+        if (fd < 0) {
+            continue;
+        }
+        int ok = supports_yuyv_capture(fd);
+        close(fd);
+        if (ok) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
 int v4l2_cap_open(v4l2_cap_t *cap, const char *dev, int width, int height, int fps)
 {
     memset(cap, 0, sizeof(*cap));
+
+    char detected_dev[32];
+    if (!dev || strcmp(dev, "auto") == 0) {
+        if (find_capture_device(detected_dev, sizeof(detected_dev)) < 0) {
+            fprintf(stderr, "v4l2: no YUYV capture device found in /dev/video0..63\n");
+            return -1;
+        }
+        dev = detected_dev;
+    }
+
     cap->fd = open(dev, O_RDWR | O_NONBLOCK);
     if (cap->fd < 0) {
         perror("v4l2: open");
@@ -34,8 +91,8 @@ int v4l2_cap_open(v4l2_cap_t *cap, const char *dev, int width, int height, int f
         perror("v4l2: VIDIOC_QUERYCAP");
         goto err;
     }
-    if (!(vcap.capabilities & V4L2_CAP_VIDEO_CAPTURE) ||
-        !(vcap.capabilities & V4L2_CAP_STREAMING)) {
+    uint32_t caps = get_device_caps(&vcap);
+    if (!(caps & V4L2_CAP_VIDEO_CAPTURE) || !(caps & V4L2_CAP_STREAMING)) {
         fprintf(stderr, "v4l2: device %s lacks capture/streaming support\n", dev);
         goto err;
     }

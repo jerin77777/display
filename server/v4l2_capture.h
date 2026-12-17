@@ -21,6 +21,7 @@ typedef struct {
 
 /**
  * Open V4L2 capture device, configure YUYV format and FPS, and start MMAP streaming.
+ * If dev is NULL or "auto", probes /dev/video0..63 for the first YUYV capture device.
  * Returns 0 on success, -1 on error.
  */
 int v4l2_cap_open(v4l2_cap_t *cap, const char *dev, int width, int height, int fps);

@@ -46,9 +46,14 @@ make client
    chmod +x scripts/connect_radxa.sh
    sudo ./scripts/connect_radxa.sh WirelessHDMI whdmi1234
    ```
-3. **Start the server** on the Arduino UNO Q (**no IP needed**):
+3. **Start the server** on the Arduino UNO Q (**no IP needed**; auto-detects the YUYV capture device):
    ```bash
-   ./whdmi_server -d /dev/video0 -W 1280 -H 720 -f 30 -b 4000
+   ./whdmi_server -W 1280 -H 720 -f 30 -b 4000
+   ```
+   To run the server automatically on startup (`systemd` service with auto-restart):
+   ```bash
+   chmod +x scripts/install_server_service.sh
+   sudo ./scripts/install_server_service.sh -W 1280 -H 720 -f 30 -b 4000
    ```
 4. **Start the client** on the Radxa (**no IP needed**):
    ```bash

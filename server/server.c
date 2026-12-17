@@ -219,7 +219,7 @@ static void print_usage(const char *prog)
             "Usage: %s [options]\n"
             "  -c <ip>       Client IP address (optional; auto-discovers if omitted)\n"
             "  -p <port>     UDP port (default: %d)\n"
-            "  -d <dev>      V4L2 device (default: /dev/video0)\n"
+            "  -d <dev>      V4L2 device (default: auto)\n"
             "  -W <width>    Capture width (default: 1280)\n"
             "  -H <height>   Capture height (default: 720)\n"
             "  -f <fps>      Target FPS (default: 30)\n"
@@ -231,7 +231,7 @@ static void print_usage(const char *prog)
 int main(int argc, char **argv)
 {
     const char *client_ip = NULL;
-    const char *dev       = "/dev/video0";
+    const char *dev       = "auto";
     const char *enc_mode  = "auto";
     uint16_t port         = WHDMI_DEFAULT_PORT;
     int width             = 1280;
