@@ -63,6 +63,12 @@ make client
    # Fullscreen without X11/Wayland (direct KMS/DRM)
    SDL_VIDEODRIVER=kmsdrm ./whdmi_client -F
    ```
+   To run the client automatically on startup (`systemd` service using `kmsdrm` fullscreen):
+   ```bash
+   chmod +x scripts/install_client_service.sh
+   sudo ./scripts/install_client_service.sh -F
+   ```
+   *(If your Radxa boots into an X11/Wayland desktop instead of console, `kmsdrm` cannot claim the display while the desktop is running—stop/disable the desktop display manager or launch `./whdmi_client -F` from your desktop's autostart instead.)*
    - The client automatically discovers the server via UDP broadcast (`WHDMI_FLAG_HELLO`) and the server immediately locks onto the client's IP and sends a keyframe.
    - You can still pass `-c <RADXA_IP>` to `whdmi_server` or `-s <SERVER_IP>` to `whdmi_client` if needed on networks that block UDP broadcast.
    - Use `-e x264` or `-e v4l2` on the server to force a specific encoder (default `-e auto` tries `h264_v4l2m2m` first).
