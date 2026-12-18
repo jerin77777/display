@@ -33,7 +33,15 @@ nmcli con modify "${CON_NAME}" \
     ipv4.addresses 192.168.50.1/24 \
     ipv6.method ignore
 
-nmcli con up "${CON_NAME}"
+if ! nmcli con up "${CON_NAME}"; then
+    if [[ "${BAND}" != "bg" ]]; then
+        echo "Warning: band '${BAND}' failed to start AP, falling back to 2.4 GHz (bg)..." >&2
+        nmcli con modify "${CON_NAME}" 802-11-wireless.band bg
+        nmcli con up "${CON_NAME}"
+    else
+        exit 1
+    fi
+fi
 
 # Disable Wi-Fi power saving for minimal latency
 iw dev "${IFACE}" set power_save off >/dev/null 2>&1 || true

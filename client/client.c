@@ -271,6 +271,39 @@ static reasm_slot_t *find_or_alloc_slot(reasm_slot_t slots[REASM_SLOTS], uint32_
     return &slots[idx];
 }
 
+static void add_hello_target(uint32_t *targets, int *count, int max_targets, uint32_t addr)
+{
+    if (addr == 0 || *count >= max_targets) return;
+    for (int i = 0; i < *count; i++) {
+        if (targets[i] == addr) return;
+    }
+    targets[(*count)++] = addr;
+}
+
+static void collect_route_gateways(uint32_t *targets, int *count, int max_targets)
+{
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f) return;
+
+    char line[256];
+    /* Skip header line */
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return;
+    }
+
+    while (fgets(line, sizeof(line), f)) {
+        char iface[32];
+        unsigned long dest = 0, gw = 0, flags = 0;
+        if (sscanf(line, "%31s %lx %lx %lx", iface, &dest, &gw, &flags) == 4) {
+            if ((flags & 0x3u) == 0x3u && gw != 0) {
+                add_hello_target(targets, count, max_targets, (uint32_t)gw);
+            }
+        }
+    }
+    fclose(f);
+}
+
 static void send_hello(int sock, uint16_t port, const struct sockaddr_in *unicast_dst)
 {
     whdmi_pkt_hdr_t hdr;
@@ -284,9 +317,14 @@ static void send_hello(int sock, uint16_t port, const struct sockaddr_in *unicas
         return;
     }
 
-    /* Send directed broadcast on each UP IPv4 interface (works even if another
-     * interface like eth0 holds the default route or no default route exists). */
-    int sent_any = 0;
+    /* Probe gateways (e.g. 192.168.50.1 on the AP via unicast), subnet .1 hosts,
+     * per-interface directed broadcasts, and global broadcast. Unicast to the AP
+     * gateway avoids 802.11 broadcast drops and works even if eth0 has default route. */
+    uint32_t targets[32];
+    int ntargets = 0;
+
+    collect_route_gateways(targets, &ntargets, 32);
+
     struct ifaddrs *ifaddr = NULL;
     if (getifaddrs(&ifaddr) == 0) {
         for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
@@ -296,27 +334,48 @@ static void send_hello(int sock, uint16_t port, const struct sockaddr_in *unicas
             if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) {
                 continue;
             }
-            if (!(ifa->ifa_flags & IFF_BROADCAST) || !ifa->ifa_broadaddr) {
-                continue;
+            uint32_t ip = ((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr;
+            if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+                uint32_t mask = ((const struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
+                uint32_t gw1  = (ip & mask) | htonl(1u);
+                if (gw1 != ip) {
+                    add_hello_target(targets, &ntargets, 32, gw1);
+                }
             }
-            struct sockaddr_in bcast = *(const struct sockaddr_in *)ifa->ifa_broadaddr;
-            bcast.sin_port = htons(port);
-            if (sendto(sock, &hdr, sizeof(hdr), 0,
-                       (const struct sockaddr *)&bcast, sizeof(bcast)) >= 0) {
-                sent_any = 1;
+            if ((ifa->ifa_flags & IFF_BROADCAST) && ifa->ifa_broadaddr) {
+                uint32_t bcast = ((const struct sockaddr_in *)ifa->ifa_broadaddr)->sin_addr.s_addr;
+                add_hello_target(targets, &ntargets, 32, bcast);
             }
         }
         freeifaddrs(ifaddr);
     }
 
-    struct sockaddr_in global_bcast;
-    memset(&global_bcast, 0, sizeof(global_bcast));
-    global_bcast.sin_family      = AF_INET;
-    global_bcast.sin_port        = htons(port);
-    global_bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    if (sendto(sock, &hdr, sizeof(hdr), 0,
-               (const struct sockaddr *)&global_bcast, sizeof(global_bcast)) >= 0) {
-        sent_any = 1;
+    add_hello_target(targets, &ntargets, 32, htonl(INADDR_BROADCAST));
+
+    static int logged_targets = 0;
+    int sent_any = 0;
+    for (int i = 0; i < ntargets; i++) {
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family      = AF_INET;
+        dst.sin_port        = htons(port);
+        dst.sin_addr.s_addr = targets[i];
+        if (sendto(sock, &hdr, sizeof(hdr), 0,
+                   (const struct sockaddr *)&dst, sizeof(dst)) >= 0) {
+            sent_any = 1;
+        }
+    }
+
+    if (!logged_targets) {
+        logged_targets = 1;
+        fprintf(stderr, "client: discovery probing");
+        for (int i = 0; i < ntargets; i++) {
+            char ipbuf[INET_ADDRSTRLEN];
+            struct in_addr in = { .s_addr = targets[i] };
+            inet_ntop(AF_INET, &in, ipbuf, sizeof(ipbuf));
+            fprintf(stderr, "%s%s", (i == 0) ? " " : ", ", ipbuf);
+        }
+        fprintf(stderr, "\n");
     }
 
     if (!sent_any) {
