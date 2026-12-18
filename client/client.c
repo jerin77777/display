@@ -238,7 +238,6 @@ static reasm_slot_t *find_or_alloc_slot(reasm_slot_t slots[REASM_SLOTS], uint32_
     int free_idx   = -1;
     int oldest_idx = 0;
 
-    touch_input_close(&touch);
     for (int i = 0; i < REASM_SLOTS; i++) {
         if (slots[i].active && slots[i].frame_id == frame_id) {
             return &slots[i];
@@ -354,7 +353,6 @@ int main(int argc, char **argv)
 
     reasm_slot_t slots[REASM_SLOTS];
     memset(slots, 0, sizeof(slots));
-    touch_input_close(&touch);
     for (int i = 0; i < REASM_SLOTS; i++) {
         slots[i].buf = malloc(MAX_FRAME_SIZE);
         if (!slots[i].buf) {
