@@ -301,8 +301,7 @@ int main(int argc, char **argv)
     AVPacket *pkt  = av_packet_alloc();
     if (!frame || !pkt) {
         fprintf(stderr, "av_frame_alloc/av_packet_alloc failed\n");
-        hid_touch_close(&hid);
-    av_frame_free(&frame);
+        av_frame_free(&frame);
         av_packet_free(&pkt);
         avcodec_free_context(&enc);
         close(sock);
@@ -315,8 +314,7 @@ int main(int argc, char **argv)
     frame->height = enc->height;
     if (av_frame_get_buffer(frame, 32) < 0) {
         fprintf(stderr, "av_frame_get_buffer failed\n");
-        hid_touch_close(&hid);
-    av_frame_free(&frame);
+        av_frame_free(&frame);
         av_packet_free(&pkt);
         avcodec_free_context(&enc);
         close(sock);

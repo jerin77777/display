@@ -4,8 +4,10 @@
 #include <SDL2/SDL.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -262,11 +264,57 @@ static reasm_slot_t *find_or_alloc_slot(reasm_slot_t slots[REASM_SLOTS], uint32_
     return &slots[idx];
 }
 
-static void send_hello(int sock, const struct sockaddr_in *dst)
+static void send_hello(int sock, uint16_t port, const struct sockaddr_in *unicast_dst)
 {
     whdmi_pkt_hdr_t hdr;
     whdmi_hdr_pack(&hdr, 0, 0, 1, 0, WHDMI_FLAG_HELLO);
-    sendto(sock, &hdr, sizeof(hdr), 0, (const struct sockaddr *)dst, sizeof(*dst));
+
+    if (unicast_dst) {
+        if (sendto(sock, &hdr, sizeof(hdr), 0,
+                   (const struct sockaddr *)unicast_dst, sizeof(*unicast_dst)) < 0) {
+            perror("client: send_hello");
+        }
+        return;
+    }
+
+    /* Send directed broadcast on each UP IPv4 interface (works even if another
+     * interface like eth0 holds the default route or no default route exists). */
+    int sent_any = 0;
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) == 0) {
+        for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
+                continue;
+            }
+            if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) {
+                continue;
+            }
+            if (!(ifa->ifa_flags & IFF_BROADCAST) || !ifa->ifa_broadaddr) {
+                continue;
+            }
+            struct sockaddr_in bcast = *(const struct sockaddr_in *)ifa->ifa_broadaddr;
+            bcast.sin_port = htons(port);
+            if (sendto(sock, &hdr, sizeof(hdr), 0,
+                       (const struct sockaddr *)&bcast, sizeof(bcast)) >= 0) {
+                sent_any = 1;
+            }
+        }
+        freeifaddrs(ifaddr);
+    }
+
+    struct sockaddr_in global_bcast;
+    memset(&global_bcast, 0, sizeof(global_bcast));
+    global_bcast.sin_family      = AF_INET;
+    global_bcast.sin_port        = htons(port);
+    global_bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    if (sendto(sock, &hdr, sizeof(hdr), 0,
+               (const struct sockaddr *)&global_bcast, sizeof(global_bcast)) >= 0) {
+        sent_any = 1;
+    }
+
+    if (!sent_any) {
+        perror("client: broadcast hello failed");
+    }
 }
 
 typedef struct {
@@ -404,7 +452,7 @@ int main(int argc, char **argv)
         uint64_t now = now_ms();
         uint64_t hello_interval = has_synced ? 2000 : 500;
         if (now - last_hello_ms >= hello_interval) {
-            send_hello(sock, &hello_dst);
+            send_hello(sock, port, server_ip ? &hello_dst : NULL);
             last_hello_ms = now;
         }
 
