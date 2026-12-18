@@ -15,10 +15,10 @@ all: server client
 server: whdmi_server
 client: whdmi_client
 
-whdmi_server: server/server.c server/v4l2_capture.c common/yuv_convert.c
+whdmi_server: server/server.c server/v4l2_capture.c server/hid_touch.c common/yuv_convert.c
 	$(CC) $(SERVER_CFLAGS) $^ -o $@ $(SERVER_LIBS)
 
-whdmi_client: client/client.c
+whdmi_client: client/client.c client/touch_input.c
 	$(CC) $(CLIENT_CFLAGS) $^ -o $@ $(CLIENT_LIBS)
 
 clean:

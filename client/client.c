@@ -1,4 +1,5 @@
 #include "../common/protocol.h"
+#include "touch_input.h"
 
 #include <SDL2/SDL.h>
 #include <arpa/inet.h>
@@ -237,6 +238,7 @@ static reasm_slot_t *find_or_alloc_slot(reasm_slot_t slots[REASM_SLOTS], uint32_
     int free_idx   = -1;
     int oldest_idx = 0;
 
+    touch_input_close(&touch);
     for (int i = 0; i < REASM_SLOTS; i++) {
         if (slots[i].active && slots[i].frame_id == frame_id) {
             return &slots[i];
@@ -268,6 +270,30 @@ static void send_hello(int sock, const struct sockaddr_in *dst)
     sendto(sock, &hdr, sizeof(hdr), 0, (const struct sockaddr *)dst, sizeof(*dst));
 }
 
+typedef struct {
+    int                       sock;
+    const struct sockaddr_in *dst;
+    int                       has_dst;
+} touch_send_ctx_t;
+
+static void on_touch_event(const whdmi_touch_evt_t *evt, void *user)
+{
+    touch_send_ctx_t *ctx = (touch_send_ctx_t *)user;
+    if (!ctx->has_dst) return;
+
+    uint8_t pkt[sizeof(whdmi_pkt_hdr_t) + sizeof(whdmi_touch_evt_t)];
+    whdmi_hdr_pack((whdmi_pkt_hdr_t *)pkt, 0, 0, 1,
+                   (uint16_t)sizeof(whdmi_touch_evt_t), WHDMI_FLAG_TOUCH);
+
+    whdmi_touch_evt_t net_evt = *evt;
+    net_evt.x = htons(evt->x);
+    net_evt.y = htons(evt->y);
+    memcpy(pkt + sizeof(whdmi_pkt_hdr_t), &net_evt, sizeof(net_evt));
+
+    sendto(ctx->sock, pkt, sizeof(pkt), 0,
+           (const struct sockaddr *)ctx->dst, sizeof(*ctx->dst));
+}
+
 static void print_usage(const char *prog)
 {
     fprintf(stderr,
@@ -275,6 +301,7 @@ static void print_usage(const char *prog)
             "  -s <ip>       Server IP (optional; broadcasts discovery if omitted)\n"
             "  -p <port>     UDP listen port (default: %d)\n"
             "  -d <dec>      Decoder: auto | v4l2 | sw (default: auto)\n"
+            "  -t <dev>      Touch evdev device (default: auto, or 'none')\n"
             "  -F            Start in fullscreen mode\n"
             "  -V            Enable VSync (off by default for lowest latency)\n",
             prog, WHDMI_DEFAULT_PORT);
@@ -285,15 +312,17 @@ int main(int argc, char **argv)
     const char *server_ip = NULL;
     uint16_t port         = WHDMI_DEFAULT_PORT;
     const char *dec_mode  = "auto";
+    const char *touch_dev = "auto";
     int fullscreen        = 0;
     int vsync             = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "s:p:d:FVh")) != -1) {
+    while ((opt = getopt(argc, argv, "s:p:d:t:FVh")) != -1) {
         switch (opt) {
         case 's': server_ip  = optarg; break;
         case 'p': port       = (uint16_t)atoi(optarg); break;
         case 'd': dec_mode   = optarg; break;
+        case 't': touch_dev  = optarg; break;
         case 'F': fullscreen = 1; break;
         case 'V': vsync      = 1; break;
         default:
@@ -325,6 +354,7 @@ int main(int argc, char **argv)
 
     reasm_slot_t slots[REASM_SLOTS];
     memset(slots, 0, sizeof(slots));
+    touch_input_close(&touch);
     for (int i = 0; i < REASM_SLOTS; i++) {
         slots[i].buf = malloc(MAX_FRAME_SIZE);
         if (!slots[i].buf) {
@@ -349,6 +379,17 @@ int main(int argc, char **argv)
     } else {
         hello_dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     }
+
+    touch_input_t touch;
+    touch_input_open(&touch, touch_dev);
+
+    struct sockaddr_in server_addr = hello_dst;
+    int has_server = (server_ip != NULL);
+    touch_send_ctx_t touch_ctx = {
+        .sock    = sock,
+        .dst     = &server_addr,
+        .has_dst = has_server,
+    };
 
     int has_synced         = 0;
     int need_keyframe      = 1;
@@ -378,17 +419,35 @@ int main(int argc, char **argv)
         }
         if (!g_running) break;
 
-        struct pollfd pfd = { .fd = sock, .events = POLLIN };
-        int pr = poll(&pfd, 1, 15);
+        struct pollfd pfds[2];
+        pfds[0].fd      = sock;
+        pfds[0].events  = POLLIN;
+        pfds[0].revents = 0;
+        nfds_t nfds     = 1;
+        if (touch.fd >= 0) {
+            pfds[1].fd      = touch.fd;
+            pfds[1].events  = POLLIN;
+            pfds[1].revents = 0;
+            nfds            = 2;
+        }
+
+        int pr = poll(pfds, nfds, 15);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pr == 0) continue;
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+            touch_ctx.has_dst = has_server;
+            touch_input_poll(&touch, on_touch_event, &touch_ctx);
+        }
+        if (!(pfds[0].revents & POLLIN)) continue;
 
         /* Drain all queued UDP packets without blocking */
         while (g_running) {
-            ssize_t n = recv(sock, udp_buf, sizeof(udp_buf), MSG_DONTWAIT);
+            struct sockaddr_in src;
+            socklen_t srclen = sizeof(src);
+            ssize_t n = recvfrom(sock, udp_buf, sizeof(udp_buf), MSG_DONTWAIT,
+                                 (struct sockaddr *)&src, &srclen);
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 if (errno == EINTR) continue;
@@ -402,8 +461,13 @@ int main(int argc, char **argv)
                                  &fid, &cidx, &total, &plen, &flags) < 0) {
                 continue;
             }
-            if (flags & WHDMI_FLAG_HELLO) {
-                continue; /* Ignore our own broadcast HELLO */
+            if (flags & (WHDMI_FLAG_HELLO | WHDMI_FLAG_TOUCH)) {
+                continue; /* Ignore our own broadcast HELLO or touch echoes */
+            }
+            if (!has_server) {
+                server_addr = src;
+                server_addr.sin_port = htons(port);
+                has_server = 1;
             }
             if ((size_t)n < sizeof(whdmi_pkt_hdr_t) + plen) continue;
 
@@ -471,6 +535,7 @@ int main(int argc, char **argv)
         }
     }
 
+    touch_input_close(&touch);
     for (int i = 0; i < REASM_SLOTS; i++) {
         free(slots[i].buf);
     }

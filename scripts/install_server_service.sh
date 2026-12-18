@@ -32,6 +32,7 @@ Type=simple
 User=${RUN_USER}
 SupplementaryGroups=video
 WorkingDirectory=${REPO_DIR}
+ExecStartPre=-+${REPO_DIR}/scripts/setup_hid_touch.sh
 ExecStart=${BIN_PATH}${EXTRA_ARGS:+ ${EXTRA_ARGS}}
 Restart=always
 RestartSec=2

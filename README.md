@@ -73,3 +73,13 @@ make client
    - You can still pass `-c <RADXA_IP>` to `whdmi_server` or `-s <SERVER_IP>` to `whdmi_client` if needed on networks that block UDP broadcast.
    - Use `-e x264` or `-e v4l2` on the server to force a specific encoder (default `-e auto` tries `h264_v4l2m2m` first).
    - Use `-d sw` or `-d v4l2` on the client to force a specific decoder.
+
+---
+
+## Wireless USB Touch (Client → Server → PC/Laptop)
+1. **On the Arduino UNO Q (server)**, connect its USB-C/OTG port to the PC/laptop and enable the USB HID touchscreen gadget:
+   ```bash
+   chmod +x scripts/setup_hid_touch.sh
+   sudo ./scripts/setup_hid_touch.sh
+   ```
+2. **On the Radxa (client)**, `whdmi_client` automatically detects the USB touchscreen (`/dev/input/event*`) and forwards touch events over UDP port `5004` to `whdmi_server`, which injects them into `/dev/hidg0` (use `-t /dev/input/eventX` or `-t none` to override).

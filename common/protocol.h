@@ -11,6 +11,19 @@
 #define WHDMI_MAX_CHUNKS   1024u    /* Max ~1.4 MB per compressed frame */
 #define WHDMI_FLAG_KEY     (1u << 0)
 #define WHDMI_FLAG_HELLO   (1u << 1)
+#define WHDMI_FLAG_TOUCH   (1u << 2)
+
+#define WHDMI_TOUCH_UP     0u
+#define WHDMI_TOUCH_DOWN   1u
+#define WHDMI_TOUCH_MOVE   2u
+
+/* 6-byte touch payload following whdmi_pkt_hdr_t when WHDMI_FLAG_TOUCH is set */
+typedef struct __attribute__((packed)) {
+    uint8_t  action;
+    uint8_t  slot;
+    uint16_t x; /* Normalized 0..65535 (network byte order) */
+    uint16_t y; /* Normalized 0..65535 (network byte order) */
+} whdmi_touch_evt_t;
 
 /* 16-byte network header (all multi-byte fields in network byte order) */
 typedef struct __attribute__((packed)) {

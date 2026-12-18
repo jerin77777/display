@@ -1,5 +1,6 @@
 #include "../common/protocol.h"
 #include "../common/yuv_convert.h"
+#include "hid_touch.h"
 #include "v4l2_capture.h"
 
 #include <arpa/inet.h>
@@ -50,6 +51,17 @@ static int open_udp_socket(const char *ip, uint16_t port,
     int tos = IPTOS_LOWDELAY;
     setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family      = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind_addr.sin_port        = htons(port);
+    if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+        perror("bind");
+        close(fd);
+        return -1;
+    }
+
     memset(client_addr, 0, sizeof(*client_addr));
     if (ip) {
         client_addr->sin_family = AF_INET;
@@ -61,56 +73,58 @@ static int open_udp_socket(const char *ip, uint16_t port,
         }
         *has_client = 1;
     } else {
-        struct sockaddr_in bind_addr;
-        memset(&bind_addr, 0, sizeof(bind_addr));
-        bind_addr.sin_family      = AF_INET;
-        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        bind_addr.sin_port        = htons(port);
-        if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-            perror("bind");
-            close(fd);
-            return -1;
-        }
         *has_client = 0;
     }
 
     return fd;
 }
 
-static void poll_client_hello(int sock, struct sockaddr_in *client_addr,
-                              int *has_client, uint64_t *last_hello_ms,
-                              int *force_idr)
+static void poll_client_packets(int sock, int fixed_client,
+                                struct sockaddr_in *client_addr,
+                                int *has_client, uint64_t *last_hello_ms,
+                                int *force_idr, hid_touch_t *hid)
 {
-    whdmi_pkt_hdr_t hdr;
+    uint8_t buf[sizeof(whdmi_pkt_hdr_t) + sizeof(whdmi_touch_evt_t)];
     struct sockaddr_in src;
     socklen_t srclen = sizeof(src);
 
     while (1) {
-        ssize_t n = recvfrom(sock, &hdr, sizeof(hdr), MSG_DONTWAIT,
+        ssize_t n = recvfrom(sock, buf, sizeof(buf), MSG_DONTWAIT,
                              (struct sockaddr *)&src, &srclen);
         if (n < 0) {
             break;
         }
-        if ((size_t)n < sizeof(hdr)) {
+        if ((size_t)n < sizeof(whdmi_pkt_hdr_t)) {
+            srclen = sizeof(src);
             continue;
         }
 
         uint32_t fid;
         uint16_t cidx, total, plen, flags;
-        if (whdmi_hdr_unpack(&hdr, &fid, &cidx, &total, &plen, &flags) == 0 &&
-            (flags & WHDMI_FLAG_HELLO)) {
-            int changed = (!*has_client ||
-                           src.sin_addr.s_addr != client_addr->sin_addr.s_addr ||
-                           src.sin_port != client_addr->sin_port);
-            *client_addr   = src;
-            *has_client    = 1;
-            *last_hello_ms = now_ms();
-            if (changed) {
-                char ipbuf[INET_ADDRSTRLEN];
-                inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
-                fprintf(stderr, "server: client registered %s:%u\n",
-                        ipbuf, ntohs(src.sin_port));
-                *force_idr = 1;
+        if (whdmi_hdr_unpack((const whdmi_pkt_hdr_t *)buf,
+                             &fid, &cidx, &total, &plen, &flags) == 0) {
+            if (!fixed_client && (flags & WHDMI_FLAG_HELLO)) {
+                int changed = (!*has_client ||
+                               src.sin_addr.s_addr != client_addr->sin_addr.s_addr ||
+                               src.sin_port != client_addr->sin_port);
+                *client_addr   = src;
+                *has_client    = 1;
+                *last_hello_ms = now_ms();
+                if (changed) {
+                    char ipbuf[INET_ADDRSTRLEN];
+                    inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
+                    fprintf(stderr, "server: client registered %s:%u\n",
+                            ipbuf, ntohs(src.sin_port));
+                    *force_idr = 1;
+                }
+            } else if ((flags & WHDMI_FLAG_TOUCH) &&
+                       (size_t)n >= sizeof(whdmi_pkt_hdr_t) + sizeof(whdmi_touch_evt_t) &&
+                       plen == sizeof(whdmi_touch_evt_t)) {
+                whdmi_touch_evt_t evt;
+                memcpy(&evt, buf + sizeof(whdmi_pkt_hdr_t), sizeof(evt));
+                evt.x = ntohs(evt.x);
+                evt.y = ntohs(evt.y);
+                hid_touch_send(hid, &evt);
             }
         }
         srclen = sizeof(src);
@@ -224,7 +238,8 @@ static void print_usage(const char *prog)
             "  -H <height>   Capture height (default: 720)\n"
             "  -f <fps>      Target FPS (default: 30)\n"
             "  -b <kbps>     H.264 bitrate in kbps (default: 4000)\n"
-            "  -e <enc>      Encoder: auto | v4l2 | x264 (default: auto)\n",
+            "  -e <enc>      Encoder: auto | v4l2 | x264 (default: auto)\n"
+            "  -t <hidg>     USB HID gadget device for touch (default: /dev/hidg0, or 'none')\n",
             prog, WHDMI_DEFAULT_PORT);
 }
 
@@ -233,6 +248,7 @@ int main(int argc, char **argv)
     const char *client_ip = NULL;
     const char *dev       = "auto";
     const char *enc_mode  = "auto";
+    const char *hid_dev   = "/dev/hidg0";
     uint16_t port         = WHDMI_DEFAULT_PORT;
     int width             = 1280;
     int height            = 720;
@@ -240,7 +256,7 @@ int main(int argc, char **argv)
     int bitrate_kbps      = 4000;
 
     int opt;
-    while ((opt = getopt(argc, argv, "c:p:d:W:H:f:b:e:h")) != -1) {
+    while ((opt = getopt(argc, argv, "c:p:d:W:H:f:b:e:t:h")) != -1) {
         switch (opt) {
         case 'c': client_ip    = optarg; break;
         case 'p': port         = (uint16_t)atoi(optarg); break;
@@ -250,6 +266,7 @@ int main(int argc, char **argv)
         case 'f': fps          = atoi(optarg); break;
         case 'b': bitrate_kbps = atoi(optarg); break;
         case 'e': enc_mode     = optarg; break;
+        case 't': hid_dev      = optarg; break;
         default:
             print_usage(argv[0]);
             return 1;
@@ -284,7 +301,8 @@ int main(int argc, char **argv)
     AVPacket *pkt  = av_packet_alloc();
     if (!frame || !pkt) {
         fprintf(stderr, "av_frame_alloc/av_packet_alloc failed\n");
-        av_frame_free(&frame);
+        hid_touch_close(&hid);
+    av_frame_free(&frame);
         av_packet_free(&pkt);
         avcodec_free_context(&enc);
         close(sock);
@@ -297,13 +315,17 @@ int main(int argc, char **argv)
     frame->height = enc->height;
     if (av_frame_get_buffer(frame, 32) < 0) {
         fprintf(stderr, "av_frame_get_buffer failed\n");
-        av_frame_free(&frame);
+        hid_touch_close(&hid);
+    av_frame_free(&frame);
         av_packet_free(&pkt);
         avcodec_free_context(&enc);
         close(sock);
         v4l2_cap_close(&cap);
         return 1;
     }
+
+    hid_touch_t hid;
+    hid_touch_open(&hid, hid_dev);
 
     uint32_t frame_id      = 0;
     int64_t pts            = 0;
@@ -320,13 +342,11 @@ int main(int argc, char **argv)
     }
 
     while (g_running) {
-        if (!client_ip) {
-            poll_client_hello(sock, &client_addr, &has_client,
-                              &last_hello_ms, &force_idr);
-            if (has_client && (now_ms() - last_hello_ms > 10000)) {
-                fprintf(stderr, "server: client timed out, waiting for client...\n");
-                has_client = 0;
-            }
+        poll_client_packets(sock, client_ip != NULL, &client_addr,
+                            &has_client, &last_hello_ms, &force_idr, &hid);
+        if (!client_ip && has_client && (now_ms() - last_hello_ms > 10000)) {
+            fprintf(stderr, "server: client timed out, waiting for client...\n");
+            has_client = 0;
         }
 
         const uint8_t *yuyv = NULL;
@@ -391,6 +411,7 @@ int main(int argc, char **argv)
         }
     }
 
+    hid_touch_close(&hid);
     av_frame_free(&frame);
     av_packet_free(&pkt);
     avcodec_free_context(&enc);
