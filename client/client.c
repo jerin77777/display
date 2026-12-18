@@ -518,7 +518,16 @@ int main(int argc, char **argv)
             if ((size_t)n < sizeof(whdmi_pkt_hdr_t) + plen) continue;
 
             if (has_synced && (int32_t)(fid - last_frame) <= 0) {
-                continue; /* Late packet for an already-processed frame */
+                /* If server restarted (frame_id jumped far back on a keyframe), resync */
+                if ((flags & WHDMI_FLAG_KEY) && (int32_t)(fid - last_frame) < -10) {
+                    has_synced    = 0;
+                    need_keyframe = 1;
+                    for (int i = 0; i < REASM_SLOTS; i++) {
+                        slots[i].active = 0;
+                    }
+                } else {
+                    continue; /* Late packet for an already-processed frame */
+                }
             }
 
             reasm_slot_t *s = find_or_alloc_slot(slots, fid);
@@ -564,6 +573,8 @@ int main(int argc, char **argv)
                         stat_frames++;
                         av_frame_unref(frame);
                     }
+                } else {
+                    need_keyframe = 1;
                 }
                 s->active = 0;
             }

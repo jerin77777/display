@@ -189,6 +189,125 @@ static AVCodecContext *open_h264_encoder(const char *mode, int width, int height
     return NULL;
 }
 
+typedef struct {
+    uint8_t  sps[512];
+    size_t   sps_len;
+    uint8_t  pps[512];
+    size_t   pps_len;
+    uint8_t *send_buf;
+    size_t   send_cap;
+} h264_hdr_cache_t;
+
+static void h264_cache_store_nal(uint8_t *dst, size_t dst_cap, size_t *dst_len,
+                                 const uint8_t *nal, size_t nal_len)
+{
+    if (nal_len == 0 || 4 + nal_len > dst_cap) {
+        return;
+    }
+    dst[0] = 0;
+    dst[1] = 0;
+    dst[2] = 0;
+    dst[3] = 1;
+    memcpy(dst + 4, nal, nal_len);
+    *dst_len = 4 + nal_len;
+}
+
+static size_t find_start_code(const uint8_t *data, size_t len, size_t from, size_t *sc_len)
+{
+    for (size_t i = from; i + 3 <= len; i++) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            if (i + 4 <= len && data[i + 2] == 0 && data[i + 3] == 1) {
+                *sc_len = 4;
+                return i;
+            }
+            if (data[i + 2] == 1) {
+                *sc_len = 3;
+                return i;
+            }
+        }
+    }
+    *sc_len = 0;
+    return len;
+}
+
+static void h264_scan_annexb(h264_hdr_cache_t *c, const uint8_t *data, size_t len,
+                             int *has_sps, int *has_pps, int *has_idr, int *has_slice)
+{
+    *has_sps   = 0;
+    *has_pps   = 0;
+    *has_idr   = 0;
+    *has_slice = 0;
+
+    size_t sc_len = 0;
+    size_t pos = find_start_code(data, len, 0, &sc_len);
+    while (pos < len) {
+        size_t nal_start   = pos + sc_len;
+        size_t next_sc_len = 0;
+        size_t nal_end     = find_start_code(data, len, nal_start, &next_sc_len);
+
+        if (nal_start < nal_end) {
+            uint8_t nal_type = data[nal_start] & 0x1Fu;
+            if (nal_type == 7) {
+                *has_sps = 1;
+                h264_cache_store_nal(c->sps, sizeof(c->sps), &c->sps_len,
+                                     data + nal_start, nal_end - nal_start);
+            } else if (nal_type == 8) {
+                *has_pps = 1;
+                h264_cache_store_nal(c->pps, sizeof(c->pps), &c->pps_len,
+                                     data + nal_start, nal_end - nal_start);
+            } else if (nal_type == 5) {
+                *has_idr   = 1;
+                *has_slice = 1;
+            } else if (nal_type >= 1 && nal_type <= 4) {
+                *has_slice = 1;
+            }
+        }
+
+        pos    = nal_end;
+        sc_len = next_sc_len;
+    }
+}
+
+static void h264_cache_init(h264_hdr_cache_t *c, const AVCodecContext *enc)
+{
+    memset(c, 0, sizeof(*c));
+    if (!enc->extradata || enc->extradata_size <= 0) {
+        return;
+    }
+
+    const uint8_t *ed = enc->extradata;
+    size_t ed_len     = (size_t)enc->extradata_size;
+    if (ed_len >= 4 && ed[0] == 0 && ed[1] == 0 &&
+        (ed[2] == 1 || (ed[2] == 0 && ed[3] == 1))) {
+        int sps = 0, pps = 0, idr = 0, slice = 0;
+        h264_scan_annexb(c, ed, ed_len, &sps, &pps, &idr, &slice);
+    } else if (ed_len >= 7 && ed[0] == 1) {
+        size_t off      = 5;
+        uint8_t num_sps = ed[off++] & 0x1Fu;
+        for (uint8_t i = 0; i < num_sps && off + 2 <= ed_len; i++) {
+            uint16_t nlen = (uint16_t)((ed[off] << 8) | ed[off + 1]);
+            off += 2;
+            if (off + nlen <= ed_len) {
+                h264_cache_store_nal(c->sps, sizeof(c->sps), &c->sps_len,
+                                     ed + off, nlen);
+            }
+            off += nlen;
+        }
+        if (off < ed_len) {
+            uint8_t num_pps = ed[off++];
+            for (uint8_t i = 0; i < num_pps && off + 2 <= ed_len; i++) {
+                uint16_t nlen = (uint16_t)((ed[off] << 8) | ed[off + 1]);
+                off += 2;
+                if (off + nlen <= ed_len) {
+                    h264_cache_store_nal(c->pps, sizeof(c->pps), &c->pps_len,
+                                         ed + off, nlen);
+                }
+                off += nlen;
+            }
+        }
+    }
+}
+
 static int send_frame_udp(int sock, const struct sockaddr_in *dst,
                           uint32_t frame_id, const uint8_t *data,
                           size_t len, int is_key)
@@ -325,6 +444,9 @@ int main(int argc, char **argv)
     hid_touch_t hid;
     hid_touch_open(&hid, hid_dev);
 
+    h264_hdr_cache_t hdr_cache;
+    h264_cache_init(&hdr_cache, enc);
+
     uint32_t frame_id      = 0;
     int64_t pts            = 0;
     uint64_t stat_t0       = now_ms();
@@ -389,11 +511,53 @@ int main(int argc, char **argv)
         }
 
         while (avcodec_receive_packet(enc, pkt) == 0) {
-            int is_key = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
+            int has_sps = 0, has_pps = 0, has_idr = 0, has_slice = 0;
+            h264_scan_annexb(&hdr_cache, pkt->data, (size_t)pkt->size,
+                             &has_sps, &has_pps, &has_idr, &has_slice);
+
+            if ((has_sps || has_pps) && !has_slice) {
+                /* Standalone SPS/PPS packet: cache it and prepend to the next keyframe */
+                av_packet_unref(pkt);
+                continue;
+            }
+
+            int is_key              = ((pkt->flags & AV_PKT_FLAG_KEY) || has_idr) ? 1 : 0;
+            const uint8_t *out_data = pkt->data;
+            size_t out_len          = (size_t)pkt->size;
+
+            if (is_key && (!has_sps || !has_pps)) {
+                size_t prefix_len = (!has_sps ? hdr_cache.sps_len : 0) +
+                                    (!has_pps ? hdr_cache.pps_len : 0);
+                if (prefix_len > 0) {
+                    size_t need = prefix_len + out_len;
+                    if (need > hdr_cache.send_cap) {
+                        uint8_t *tmp = realloc(hdr_cache.send_buf, need);
+                        if (tmp) {
+                            hdr_cache.send_buf = tmp;
+                            hdr_cache.send_cap = need;
+                        }
+                    }
+                    if (hdr_cache.send_buf && need <= hdr_cache.send_cap) {
+                        size_t p = 0;
+                        if (!has_sps && hdr_cache.sps_len > 0) {
+                            memcpy(hdr_cache.send_buf + p, hdr_cache.sps, hdr_cache.sps_len);
+                            p += hdr_cache.sps_len;
+                        }
+                        if (!has_pps && hdr_cache.pps_len > 0) {
+                            memcpy(hdr_cache.send_buf + p, hdr_cache.pps, hdr_cache.pps_len);
+                            p += hdr_cache.pps_len;
+                        }
+                        memcpy(hdr_cache.send_buf + p, pkt->data, out_len);
+                        out_data = hdr_cache.send_buf;
+                        out_len  = p + out_len;
+                    }
+                }
+            }
+
             send_frame_udp(sock, &client_addr, frame_id++,
-                           pkt->data, (size_t)pkt->size, is_key);
+                           out_data, out_len, is_key);
             stat_frames++;
-            stat_bytes += (uint64_t)pkt->size;
+            stat_bytes += (uint64_t)out_len;
             av_packet_unref(pkt);
         }
 
@@ -409,6 +573,7 @@ int main(int argc, char **argv)
         }
     }
 
+    free(hdr_cache.send_buf);
     hid_touch_close(&hid);
     av_frame_free(&frame);
     av_packet_free(&pkt);
