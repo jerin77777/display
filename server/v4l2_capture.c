@@ -27,7 +27,7 @@ static uint32_t get_device_caps(const struct v4l2_capability *vcap)
                : vcap->capabilities;
 }
 
-static int supports_yuyv_capture(int fd)
+static int supports_video_capture(int fd)
 {
     struct v4l2_capability vcap;
     if (xioctl(fd, VIDIOC_QUERYCAP, &vcap) < 0) {
@@ -42,7 +42,8 @@ static int supports_yuyv_capture(int fd)
     memset(&fmtdesc, 0, sizeof(fmtdesc));
     fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     while (xioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) == 0) {
-        if (fmtdesc.pixelformat == V4L2_PIX_FMT_YUYV) {
+        if (fmtdesc.pixelformat == V4L2_PIX_FMT_YUYV ||
+            fmtdesc.pixelformat == V4L2_PIX_FMT_MJPEG) {
             return 1;
         }
         fmtdesc.index++;
@@ -58,7 +59,7 @@ static int find_capture_device(char *out_dev, size_t out_size)
         if (fd < 0) {
             continue;
         }
-        int ok = supports_yuyv_capture(fd);
+        int ok = supports_video_capture(fd);
         close(fd);
         if (ok) {
             return 0;
@@ -67,14 +68,56 @@ static int find_capture_device(char *out_dev, size_t out_size)
     return -1;
 }
 
+static int try_set_fmt_fps(int fd, uint32_t pixfmt, int width, int height, int req_fps,
+                           int *out_w, int *out_h, int *out_stride, int *out_fps)
+{
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type                = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    fmt.fmt.pix.width       = (uint32_t)width;
+    fmt.fmt.pix.height      = (uint32_t)height;
+    fmt.fmt.pix.pixelformat = pixfmt;
+    fmt.fmt.pix.field       = V4L2_FIELD_NONE;
+
+    if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0 || fmt.fmt.pix.pixelformat != pixfmt) {
+        return -1;
+    }
+
+    *out_w      = (int)fmt.fmt.pix.width;
+    *out_h      = (int)fmt.fmt.pix.height;
+    *out_stride = (int)fmt.fmt.pix.bytesperline;
+    if (pixfmt == V4L2_PIX_FMT_YUYV && *out_stride < *out_w * 2) {
+        *out_stride = *out_w * 2;
+    }
+
+    int negotiated_fps = 0;
+    struct v4l2_streamparm parm;
+    memset(&parm, 0, sizeof(parm));
+    parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (xioctl(fd, VIDIOC_G_PARM, &parm) == 0 &&
+        (parm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
+        parm.parm.capture.timeperframe.numerator   = 1;
+        parm.parm.capture.timeperframe.denominator = (uint32_t)req_fps;
+        xioctl(fd, VIDIOC_S_PARM, &parm);
+        if (parm.parm.capture.timeperframe.numerator > 0 &&
+            parm.parm.capture.timeperframe.denominator > 0) {
+            negotiated_fps = (int)(parm.parm.capture.timeperframe.denominator /
+                                   parm.parm.capture.timeperframe.numerator);
+        }
+    }
+    *out_fps = negotiated_fps;
+    return 0;
+}
+
 int v4l2_cap_open(v4l2_cap_t *cap, const char *dev, int width, int height, int fps)
 {
     memset(cap, 0, sizeof(*cap));
+    cap->fd = -1;
 
     char detected_dev[32];
     if (!dev || strcmp(dev, "auto") == 0) {
         if (find_capture_device(detected_dev, sizeof(detected_dev)) < 0) {
-            fprintf(stderr, "v4l2: no YUYV capture device found in /dev/video0..63\n");
+            fprintf(stderr, "v4l2: no YUYV/MJPEG capture device found in /dev/video0..63\n");
             return -1;
         }
         dev = detected_dev;
@@ -97,46 +140,41 @@ int v4l2_cap_open(v4l2_cap_t *cap, const char *dev, int width, int height, int f
         goto err;
     }
 
-    struct v4l2_format fmt;
-    memset(&fmt, 0, sizeof(fmt));
-    fmt.type                = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    fmt.fmt.pix.width       = (uint32_t)width;
-    fmt.fmt.pix.height      = (uint32_t)height;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-    fmt.fmt.pix.field       = V4L2_FIELD_NONE;
+    int yw = 0, yh = 0, ys = 0, yfps = 0;
+    int yuyv_ok = (try_set_fmt_fps(cap->fd, V4L2_PIX_FMT_YUYV, width, height, fps,
+                                   &yw, &yh, &ys, &yfps) == 0);
 
-    if (xioctl(cap->fd, VIDIOC_S_FMT, &fmt) < 0) {
-        perror("v4l2: VIDIOC_S_FMT (YUYV)");
-        goto err;
-    }
-    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
-        fprintf(stderr, "v4l2: device did not accept YUYV pixel format\n");
-        goto err;
-    }
-
-    cap->width  = (int)fmt.fmt.pix.width;
-    cap->height = (int)fmt.fmt.pix.height;
-    cap->stride = (int)fmt.fmt.pix.bytesperline;
-    if (cap->stride < cap->width * 2) {
-        cap->stride = cap->width * 2;
-    }
-
-    /* Request target FPS (best-effort; some HDMI capture cards ignore S_PARM) */
-    struct v4l2_streamparm parm;
-    memset(&parm, 0, sizeof(parm));
-    parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (xioctl(cap->fd, VIDIOC_G_PARM, &parm) == 0 &&
-        (parm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
-        parm.parm.capture.timeperframe.numerator   = 1;
-        parm.parm.capture.timeperframe.denominator = (uint32_t)fps;
-        xioctl(cap->fd, VIDIOC_S_PARM, &parm);
-        if (parm.parm.capture.timeperframe.numerator > 0) {
-            cap->fps = (int)(parm.parm.capture.timeperframe.denominator /
-                             parm.parm.capture.timeperframe.numerator);
+    if (yuyv_ok && (yfps == 0 || yfps >= fps)) {
+        cap->pixfmt   = V4L2_PIX_FMT_YUYV;
+        cap->is_mjpeg = 0;
+        cap->width    = yw;
+        cap->height   = yh;
+        cap->stride   = ys;
+        cap->fps      = (yfps > 0) ? yfps : fps;
+    } else {
+        int mw = 0, mh = 0, ms = 0, mfps = 0;
+        int mjpg_ok = (try_set_fmt_fps(cap->fd, V4L2_PIX_FMT_MJPEG, width, height, fps,
+                                       &mw, &mh, &ms, &mfps) == 0);
+        if (mjpg_ok && (!yuyv_ok || mfps == 0 || mfps > yfps)) {
+            cap->pixfmt   = V4L2_PIX_FMT_MJPEG;
+            cap->is_mjpeg = 1;
+            cap->width    = mw;
+            cap->height   = mh;
+            cap->stride   = ms;
+            cap->fps      = (mfps > 0) ? mfps : fps;
+        } else if (yuyv_ok) {
+            try_set_fmt_fps(cap->fd, V4L2_PIX_FMT_YUYV, width, height, fps,
+                            &yw, &yh, &ys, &yfps);
+            cap->pixfmt   = V4L2_PIX_FMT_YUYV;
+            cap->is_mjpeg = 0;
+            cap->width    = yw;
+            cap->height   = yh;
+            cap->stride   = ys;
+            cap->fps      = (yfps > 0) ? yfps : fps;
+        } else {
+            fprintf(stderr, "v4l2: device did not accept YUYV or MJPEG\n");
+            goto err;
         }
-    }
-    if (cap->fps <= 0) {
-        cap->fps = fps;
     }
 
     struct v4l2_requestbuffers req;
@@ -185,8 +223,10 @@ int v4l2_cap_open(v4l2_cap_t *cap, const char *dev, int width, int height, int f
         goto err;
     }
 
-    fprintf(stderr, "v4l2: opened %s (%dx%d @ %dfps, stride=%d, bufs=%u)\n",
-            dev, cap->width, cap->height, cap->fps, cap->stride, cap->num_bufs);
+    fprintf(stderr, "v4l2: opened %s (%s, %dx%d @ %dfps, stride=%d, bufs=%u)\n",
+            dev,
+            (cap->pixfmt == V4L2_PIX_FMT_MJPEG) ? "MJPG" : "YUYV",
+            cap->width, cap->height, cap->fps, cap->stride, cap->num_bufs);
     return 0;
 
 err:
@@ -221,6 +261,25 @@ int v4l2_cap_dequeue(v4l2_cap_t *cap, const uint8_t **data, size_t *len,
     *data    = (const uint8_t *)cap->bufs[buf.index].start;
     *len     = buf.bytesused;
     *buf_idx = buf.index;
+
+    /* Drain any newer frames already queued in V4L2 to eliminate capture lag */
+    for (unsigned i = 0; i < cap->num_bufs; i++) {
+        struct pollfd dpfd = { .fd = cap->fd, .events = POLLIN };
+        if (poll(&dpfd, 1, 0) <= 0 || !(dpfd.revents & POLLIN)) {
+            break;
+        }
+        struct v4l2_buffer nbuf;
+        memset(&nbuf, 0, sizeof(nbuf));
+        nbuf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        nbuf.memory = V4L2_MEMORY_MMAP;
+        if (xioctl(cap->fd, VIDIOC_DQBUF, &nbuf) < 0) {
+            break;
+        }
+        v4l2_cap_requeue(cap, *buf_idx);
+        *data    = (const uint8_t *)cap->bufs[nbuf.index].start;
+        *len     = nbuf.bytesused;
+        *buf_idx = nbuf.index;
+    }
     return 1;
 }
 

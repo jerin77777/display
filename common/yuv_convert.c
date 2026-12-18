@@ -1,4 +1,5 @@
 #include "yuv_convert.h"
+#include <string.h>
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -118,6 +119,162 @@ void yuyv_to_nv12(const uint8_t *src, int src_stride,
 #endif
         if (x < width) {
             yuyv_rows_to_nv12_scalar(r0, r1, y0, y1, uv, x, width);
+        }
+    }
+}
+
+static void copy_y_plane(const uint8_t *src_y, int sy_stride,
+                         uint8_t *dst_y, int dy_stride,
+                         int width, int height)
+{
+    for (int y = 0; y < height; y++) {
+        memcpy(dst_y + y * dy_stride, src_y + y * sy_stride, (size_t)width);
+    }
+}
+
+void yuv422p_to_i420(const uint8_t *src_y, int sy_stride,
+                     const uint8_t *src_u, int su_stride,
+                     const uint8_t *src_v, int sv_stride,
+                     uint8_t *dst_y, int dy_stride,
+                     uint8_t *dst_u, int du_stride,
+                     uint8_t *dst_v, int dv_stride,
+                     int width, int height)
+{
+    copy_y_plane(src_y, sy_stride, dst_y, dy_stride, width, height);
+    int cw = width >> 1;
+    int ch = height >> 1;
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *u0 = src_u + (y * 2) * su_stride;
+        const uint8_t *u1 = u0 + su_stride;
+        const uint8_t *v0 = src_v + (y * 2) * sv_stride;
+        const uint8_t *v1 = v0 + sv_stride;
+        uint8_t *du       = dst_u + y * du_stride;
+        uint8_t *dv       = dst_v + y * dv_stride;
+        int x = 0;
+#if USE_NEON
+        for (; x + 16 <= cw; x += 16) {
+            vst1q_u8(du + x, vrhaddq_u8(vld1q_u8(u0 + x), vld1q_u8(u1 + x)));
+            vst1q_u8(dv + x, vrhaddq_u8(vld1q_u8(v0 + x), vld1q_u8(v1 + x)));
+        }
+#endif
+        for (; x < cw; x++) {
+            du[x] = (uint8_t)(((unsigned)u0[x] + (unsigned)u1[x] + 1u) >> 1);
+            dv[x] = (uint8_t)(((unsigned)v0[x] + (unsigned)v1[x] + 1u) >> 1);
+        }
+    }
+}
+
+void yuv422p_to_nv12(const uint8_t *src_y, int sy_stride,
+                     const uint8_t *src_u, int su_stride,
+                     const uint8_t *src_v, int sv_stride,
+                     uint8_t *dst_y, int dy_stride,
+                     uint8_t *dst_uv, int duv_stride,
+                     int width, int height)
+{
+    copy_y_plane(src_y, sy_stride, dst_y, dy_stride, width, height);
+    int cw = width >> 1;
+    int ch = height >> 1;
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *u0 = src_u + (y * 2) * su_stride;
+        const uint8_t *u1 = u0 + su_stride;
+        const uint8_t *v0 = src_v + (y * 2) * sv_stride;
+        const uint8_t *v1 = v0 + sv_stride;
+        uint8_t *duv      = dst_uv + y * duv_stride;
+        int x = 0;
+#if USE_NEON
+        for (; x + 16 <= cw; x += 16) {
+            uint8x16_t u_avg = vrhaddq_u8(vld1q_u8(u0 + x), vld1q_u8(u1 + x));
+            uint8x16_t v_avg = vrhaddq_u8(vld1q_u8(v0 + x), vld1q_u8(v1 + x));
+            uint8x16x2_t uv  = vzipq_u8(u_avg, v_avg);
+            vst1q_u8(duv + x * 2,      uv.val[0]);
+            vst1q_u8(duv + x * 2 + 16, uv.val[1]);
+        }
+#endif
+        for (; x < cw; x++) {
+            duv[x * 2 + 0] = (uint8_t)(((unsigned)u0[x] + (unsigned)u1[x] + 1u) >> 1);
+            duv[x * 2 + 1] = (uint8_t)(((unsigned)v0[x] + (unsigned)v1[x] + 1u) >> 1);
+        }
+    }
+}
+
+void yuv420p_to_i420(const uint8_t *src_y, int sy_stride,
+                     const uint8_t *src_u, int su_stride,
+                     const uint8_t *src_v, int sv_stride,
+                     uint8_t *dst_y, int dy_stride,
+                     uint8_t *dst_u, int du_stride,
+                     uint8_t *dst_v, int dv_stride,
+                     int width, int height)
+{
+    copy_y_plane(src_y, sy_stride, dst_y, dy_stride, width, height);
+    int cw = width >> 1;
+    int ch = height >> 1;
+    for (int y = 0; y < ch; y++) {
+        memcpy(dst_u + y * du_stride, src_u + y * su_stride, (size_t)cw);
+        memcpy(dst_v + y * dv_stride, src_v + y * sv_stride, (size_t)cw);
+    }
+}
+
+void yuv420p_to_nv12(const uint8_t *src_y, int sy_stride,
+                     const uint8_t *src_u, int su_stride,
+                     const uint8_t *src_v, int sv_stride,
+                     uint8_t *dst_y, int dy_stride,
+                     uint8_t *dst_uv, int duv_stride,
+                     int width, int height)
+{
+    copy_y_plane(src_y, sy_stride, dst_y, dy_stride, width, height);
+    int cw = width >> 1;
+    int ch = height >> 1;
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *su = src_u + y * su_stride;
+        const uint8_t *sv = src_v + y * sv_stride;
+        uint8_t *duv      = dst_uv + y * duv_stride;
+        for (int x = 0; x < cw; x++) {
+            duv[x * 2 + 0] = su[x];
+            duv[x * 2 + 1] = sv[x];
+        }
+    }
+}
+
+void yuv444p_to_i420(const uint8_t *src_y, int sy_stride,
+                     const uint8_t *src_u, int su_stride,
+                     const uint8_t *src_v, int sv_stride,
+                     uint8_t *dst_y, int dy_stride,
+                     uint8_t *dst_u, int du_stride,
+                     uint8_t *dst_v, int dv_stride,
+                     int width, int height)
+{
+    copy_y_plane(src_y, sy_stride, dst_y, dy_stride, width, height);
+    int cw = width >> 1;
+    int ch = height >> 1;
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *su = src_u + (y * 2) * su_stride;
+        const uint8_t *sv = src_v + (y * 2) * sv_stride;
+        uint8_t *du       = dst_u + y * du_stride;
+        uint8_t *dv       = dst_v + y * dv_stride;
+        for (int x = 0; x < cw; x++) {
+            du[x] = su[x * 2];
+            dv[x] = sv[x * 2];
+        }
+    }
+}
+
+void yuv444p_to_nv12(const uint8_t *src_y, int sy_stride,
+                     const uint8_t *src_u, int su_stride,
+                     const uint8_t *src_v, int sv_stride,
+                     uint8_t *dst_y, int dy_stride,
+                     uint8_t *dst_uv, int duv_stride,
+                     int width, int height)
+{
+    copy_y_plane(src_y, sy_stride, dst_y, dy_stride, width, height);
+    int cw = width >> 1;
+    int ch = height >> 1;
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *su = src_u + (y * 2) * su_stride;
+        const uint8_t *sv = src_v + (y * 2) * sv_stride;
+        uint8_t *duv      = dst_uv + y * duv_stride;
+        for (int x = 0; x < cw; x++) {
+            duv[x * 2 + 0] = su[x * 2];
+            duv[x * 2 + 1] = sv[x * 2];
         }
     }
 }

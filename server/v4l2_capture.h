@@ -11,6 +11,8 @@ typedef struct {
 
 typedef struct {
     int        fd;
+    uint32_t   pixfmt;
+    int        is_mjpeg;
     int        width;
     int        height;
     int        stride;
@@ -20,14 +22,15 @@ typedef struct {
 } v4l2_cap_t;
 
 /**
- * Open V4L2 capture device, configure YUYV format and FPS, and start MMAP streaming.
- * If dev is NULL or "auto", probes /dev/video0..63 for the first YUYV capture device.
+ * Open V4L2 capture device, configure YUYV (with MJPG fallback if YUYV is unavailable
+ * or capped below target fps), and start MMAP streaming.
+ * If dev is NULL or "auto", probes /dev/video0..63 for the first capture device.
  * Returns 0 on success, -1 on error.
  */
 int v4l2_cap_open(v4l2_cap_t *cap, const char *dev, int width, int height, int fps);
 
 /**
- * Dequeue a filled YUYV frame (waits up to timeout_ms).
+ * Dequeue the latest filled frame (waits up to timeout_ms, draining older ready buffers).
  * Returns 1 if frame ready, 0 on timeout, -1 on error.
  */
 int v4l2_cap_dequeue(v4l2_cap_t *cap, const uint8_t **data, size_t *len,

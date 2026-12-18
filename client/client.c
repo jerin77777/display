@@ -61,7 +61,7 @@ static int open_udp_receiver(uint16_t port)
     int bcast = 1;
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
 
-    int rcvbuf = 2 * 1024 * 1024;
+    int rcvbuf = 4 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
     struct sockaddr_in addr;
@@ -165,6 +165,13 @@ static int display_init(sdl_display_t *d, int fullscreen, int vsync)
     if (!d->ren) {
         fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
         return -1;
+    }
+
+    SDL_RendererInfo rinfo;
+    if (SDL_GetRendererInfo(d->ren, &rinfo) == 0) {
+        fprintf(stderr, "display: SDL renderer=%s (%s)\n",
+                rinfo.name ? rinfo.name : "unknown",
+                (rinfo.flags & SDL_RENDERER_ACCELERATED) ? "hw" : "sw");
     }
 
     SDL_ShowCursor(fullscreen ? SDL_DISABLE : SDL_ENABLE);
@@ -409,8 +416,9 @@ int main(int argc, char **argv)
         }
     }
 
-    AVPacket *pkt  = av_packet_alloc();
-    AVFrame *frame = av_frame_alloc();
+    AVPacket *pkt        = av_packet_alloc();
+    AVFrame *frame       = av_frame_alloc();
+    AVFrame *render_frm  = av_frame_alloc();
     uint8_t udp_buf[sizeof(whdmi_pkt_hdr_t) + WHDMI_MAX_PAYLOAD];
 
     struct sockaddr_in hello_dst;
@@ -488,7 +496,8 @@ int main(int argc, char **argv)
         }
         if (!(pfds[0].revents & POLLIN)) continue;
 
-        /* Drain all queued UDP packets without blocking */
+        /* Drain all queued UDP packets and decode frames, rendering only the newest */
+        int have_render_frm = 0;
         while (g_running) {
             struct sockaddr_in src;
             socklen_t srclen = sizeof(src);
@@ -569,15 +578,21 @@ int main(int argc, char **argv)
                 pkt->size = (int)s->total_len;
                 if (avcodec_send_packet(dec, pkt) == 0) {
                     while (avcodec_receive_frame(dec, frame) == 0) {
-                        display_render_frame(&disp, frame);
-                        stat_frames++;
-                        av_frame_unref(frame);
+                        av_frame_unref(render_frm);
+                        av_frame_move_ref(render_frm, frame);
+                        have_render_frm = 1;
                     }
                 } else {
                     need_keyframe = 1;
                 }
                 s->active = 0;
             }
+        }
+
+        if (have_render_frm) {
+            display_render_frame(&disp, render_frm);
+            stat_frames++;
+            av_frame_unref(render_frm);
         }
 
         uint64_t t1 = now_ms();
@@ -596,6 +611,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < REASM_SLOTS; i++) {
         free(slots[i].buf);
     }
+    av_frame_free(&render_frm);
     av_frame_free(&frame);
     av_packet_free(&pkt);
     display_close(&disp);

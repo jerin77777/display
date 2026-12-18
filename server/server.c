@@ -161,13 +161,15 @@ static AVCodecContext *open_h264_encoder(const char *mode, int width, int height
         ctx->time_base    = (AVRational){ 1, fps };
         ctx->framerate    = (AVRational){ fps, 1 };
         ctx->bit_rate     = (int64_t)bitrate_kbps * 1000;
-        ctx->gop_size     = fps; /* Keyframe every 1s for fast Wi-Fi recovery */
-        ctx->max_b_frames = 0;   /* Zero B-frames = minimal latency */
+        ctx->gop_size     = fps * 2; /* Keyframe every 2s for sharp P-frames + Wi-Fi recovery */
+        ctx->max_b_frames = 0;       /* Zero B-frames = minimal latency */
         ctx->pix_fmt      = is_v4l2 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
         ctx->flags       |= AV_CODEC_FLAG_LOW_DELAY;
 
         if (!is_v4l2) {
-            ctx->thread_count = 4;
+            ctx->thread_count   = 4;
+            ctx->rc_max_rate    = ctx->bit_rate * 3 / 2;
+            ctx->rc_buffer_size = (ctx->bit_rate / (fps > 0 ? fps : 30)) * 2;
             av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
             av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
             av_opt_set(ctx->priv_data, "x264-params", "repeat-headers=1", 0);
@@ -308,6 +310,95 @@ static void h264_cache_init(h264_hdr_cache_t *c, const AVCodecContext *enc)
     }
 }
 
+static AVCodecContext *open_mjpeg_decoder(void)
+{
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
+    if (!codec) {
+        fprintf(stderr, "mjpeg: decoder not found\n");
+        return NULL;
+    }
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx) {
+        return NULL;
+    }
+    ctx->flags       |= AV_CODEC_FLAG_LOW_DELAY;
+    ctx->flags2      |= AV_CODEC_FLAG2_FAST;
+    ctx->thread_type  = FF_THREAD_SLICE;
+    ctx->thread_count = 4;
+    if (avcodec_open2(ctx, codec, NULL) < 0) {
+        fprintf(stderr, "mjpeg: failed to open decoder\n");
+        avcodec_free_context(&ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+static int convert_mjpeg_frame(const AVFrame *src, AVFrame *dst, int width, int height)
+{
+    int w = (src->width < width) ? src->width : width;
+    int h = (src->height < height) ? src->height : height;
+    w &= ~1;
+    h &= ~1;
+    if (w <= 0 || h <= 0) return -1;
+
+    int to_nv12 = (dst->format == AV_PIX_FMT_NV12);
+    switch (src->format) {
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUVJ422P:
+        if (to_nv12) {
+            yuv422p_to_nv12(src->data[0], src->linesize[0],
+                            src->data[1], src->linesize[1],
+                            src->data[2], src->linesize[2],
+                            dst->data[0], dst->linesize[0],
+                            dst->data[1], dst->linesize[1], w, h);
+        } else {
+            yuv422p_to_i420(src->data[0], src->linesize[0],
+                            src->data[1], src->linesize[1],
+                            src->data[2], src->linesize[2],
+                            dst->data[0], dst->linesize[0],
+                            dst->data[1], dst->linesize[1],
+                            dst->data[2], dst->linesize[2], w, h);
+        }
+        return 0;
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUVJ420P:
+        if (to_nv12) {
+            yuv420p_to_nv12(src->data[0], src->linesize[0],
+                            src->data[1], src->linesize[1],
+                            src->data[2], src->linesize[2],
+                            dst->data[0], dst->linesize[0],
+                            dst->data[1], dst->linesize[1], w, h);
+        } else {
+            yuv420p_to_i420(src->data[0], src->linesize[0],
+                            src->data[1], src->linesize[1],
+                            src->data[2], src->linesize[2],
+                            dst->data[0], dst->linesize[0],
+                            dst->data[1], dst->linesize[1],
+                            dst->data[2], dst->linesize[2], w, h);
+        }
+        return 0;
+    case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_YUVJ444P:
+        if (to_nv12) {
+            yuv444p_to_nv12(src->data[0], src->linesize[0],
+                            src->data[1], src->linesize[1],
+                            src->data[2], src->linesize[2],
+                            dst->data[0], dst->linesize[0],
+                            dst->data[1], dst->linesize[1], w, h);
+        } else {
+            yuv444p_to_i420(src->data[0], src->linesize[0],
+                            src->data[1], src->linesize[1],
+                            src->data[2], src->linesize[2],
+                            dst->data[0], dst->linesize[0],
+                            dst->data[1], dst->linesize[1],
+                            dst->data[2], dst->linesize[2], w, h);
+        }
+        return 0;
+    default:
+        return -1;
+    }
+}
+
 static int send_frame_udp(int sock, const struct sockaddr_in *dst,
                           uint32_t frame_id, const uint8_t *data,
                           size_t len, int is_key)
@@ -335,9 +426,14 @@ static int send_frame_udp(int sock, const struct sockaddr_in *dst,
                        total_chunks, (uint16_t)chunk_len, flags);
         memcpy(pkt + sizeof(whdmi_pkt_hdr_t), data + offset, chunk_len);
 
-        ssize_t sent = sendto(sock, pkt, sizeof(whdmi_pkt_hdr_t) + chunk_len, 0,
-                              (const struct sockaddr *)dst, sizeof(*dst));
-        if (sent < 0 && errno != EAGAIN && errno != ENOBUFS) {
+        for (int tries = 0; tries < 4; tries++) {
+            ssize_t sent = sendto(sock, pkt, sizeof(whdmi_pkt_hdr_t) + chunk_len, 0,
+                                  (const struct sockaddr *)dst, sizeof(*dst));
+            if (sent >= 0) break;
+            if (errno == EAGAIN || errno == ENOBUFS) {
+                usleep(100);
+                continue;
+            }
             perror("sendto");
             return -1;
         }
@@ -355,8 +451,8 @@ static void print_usage(const char *prog)
             "  -d <dev>      V4L2 device (default: auto)\n"
             "  -W <width>    Capture width (default: 1280)\n"
             "  -H <height>   Capture height (default: 720)\n"
-            "  -f <fps>      Target FPS (default: 30)\n"
-            "  -b <kbps>     H.264 bitrate in kbps (default: 4000)\n"
+            "  -f <fps>      Target FPS (default: 60)\n"
+            "  -b <kbps>     H.264 bitrate in kbps (default: 8000)\n"
             "  -e <enc>      Encoder: auto | v4l2 | x264 (default: auto)\n"
             "  -t <hidg>     USB HID gadget device for touch (default: /dev/hidg0, or 'none')\n",
             prog, WHDMI_DEFAULT_PORT);
@@ -371,8 +467,8 @@ int main(int argc, char **argv)
     uint16_t port         = WHDMI_DEFAULT_PORT;
     int width             = 1280;
     int height            = 720;
-    int fps               = 30;
-    int bitrate_kbps      = 4000;
+    int fps               = 60;
+    int bitrate_kbps      = 8000;
 
     int opt;
     while ((opt = getopt(argc, argv, "c:p:d:W:H:f:b:e:t:h")) != -1) {
@@ -441,6 +537,26 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    AVCodecContext *mjpeg_dec = NULL;
+    AVFrame *mjpeg_frame      = NULL;
+    AVPacket *mjpeg_pkt       = NULL;
+    if (cap.is_mjpeg) {
+        mjpeg_dec   = open_mjpeg_decoder();
+        mjpeg_frame = av_frame_alloc();
+        mjpeg_pkt   = av_packet_alloc();
+        if (!mjpeg_dec || !mjpeg_frame || !mjpeg_pkt) {
+            if (mjpeg_dec) avcodec_free_context(&mjpeg_dec);
+            av_frame_free(&mjpeg_frame);
+            av_packet_free(&mjpeg_pkt);
+            av_frame_free(&frame);
+            av_packet_free(&pkt);
+            avcodec_free_context(&enc);
+            close(sock);
+            v4l2_cap_close(&cap);
+            return 1;
+        }
+    }
+
     hid_touch_t hid;
     hid_touch_open(&hid, hid_dev);
 
@@ -469,11 +585,11 @@ int main(int argc, char **argv)
             has_client = 0;
         }
 
-        const uint8_t *yuyv = NULL;
-        size_t yuyv_len     = 0;
+        const uint8_t *raw  = NULL;
+        size_t raw_len      = 0;
         uint32_t buf_idx    = 0;
 
-        int r = v4l2_cap_dequeue(&cap, &yuyv, &yuyv_len, &buf_idx, 200);
+        int r = v4l2_cap_dequeue(&cap, &raw, &raw_len, &buf_idx, 200);
         if (r < 0) break;
         if (r == 0) continue;
 
@@ -487,21 +603,38 @@ int main(int argc, char **argv)
             break;
         }
 
-        if (enc->pix_fmt == AV_PIX_FMT_NV12) {
-            yuyv_to_nv12(yuyv, cap.stride,
-                         frame->data[0], frame->linesize[0],
-                         frame->data[1], frame->linesize[1],
-                         cap.width, cap.height);
+        if (cap.is_mjpeg) {
+            mjpeg_pkt->data = (uint8_t *)raw;
+            mjpeg_pkt->size = (int)raw_len;
+            int dec_ok = (avcodec_send_packet(mjpeg_dec, mjpeg_pkt) == 0 &&
+                          avcodec_receive_frame(mjpeg_dec, mjpeg_frame) == 0);
+            /* Release V4L2 buffer immediately after decoding MJPEG frame */
+            v4l2_cap_requeue(&cap, buf_idx);
+            if (!dec_ok) {
+                continue;
+            }
+            int conv = convert_mjpeg_frame(mjpeg_frame, frame, cap.width, cap.height);
+            av_frame_unref(mjpeg_frame);
+            if (conv < 0) {
+                continue;
+            }
         } else {
-            yuyv_to_i420(yuyv, cap.stride,
-                         frame->data[0], frame->linesize[0],
-                         frame->data[1], frame->linesize[1],
-                         frame->data[2], frame->linesize[2],
-                         cap.width, cap.height);
-        }
+            if (enc->pix_fmt == AV_PIX_FMT_NV12) {
+                yuyv_to_nv12(raw, cap.stride,
+                             frame->data[0], frame->linesize[0],
+                             frame->data[1], frame->linesize[1],
+                             cap.width, cap.height);
+            } else {
+                yuyv_to_i420(raw, cap.stride,
+                             frame->data[0], frame->linesize[0],
+                             frame->data[1], frame->linesize[1],
+                             frame->data[2], frame->linesize[2],
+                             cap.width, cap.height);
+            }
 
-        /* Release V4L2 buffer immediately after color conversion */
-        v4l2_cap_requeue(&cap, buf_idx);
+            /* Release V4L2 buffer immediately after color conversion */
+            v4l2_cap_requeue(&cap, buf_idx);
+        }
 
         frame->pts = pts++;
         frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -575,6 +708,9 @@ int main(int argc, char **argv)
 
     free(hdr_cache.send_buf);
     hid_touch_close(&hid);
+    if (mjpeg_dec) avcodec_free_context(&mjpeg_dec);
+    av_frame_free(&mjpeg_frame);
+    av_packet_free(&mjpeg_pkt);
     av_frame_free(&frame);
     av_packet_free(&pkt);
     avcodec_free_context(&enc);

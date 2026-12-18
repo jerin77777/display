@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # Configure Arduino UNO Q as a Wi-Fi Router / Access Point for Wireless HDMI
-# Usage: sudo ./scripts/setup_ap.sh [SSID] [PASSWORD] [WIFI_IFACE]
+# Usage: sudo ./scripts/setup_ap.sh [SSID] [PASSWORD] [WIFI_IFACE] [BAND]
+#   BAND: bg (2.4 GHz, default) or a (5 GHz, lower latency if hardware supports AP mode)
 
 SSID="${1:-WirelessHDMI}"
 PASS="${2:-whdmi1234}"
 IFACE="${3:-$(nmcli -t -f DEVICE,TYPE dev | awk -F: '$2=="wifi"{print $1; exit}')}"
+BAND="${4:-bg}"
 CON_NAME="whdmi-ap"
 
 if [[ -z "${IFACE}" ]]; then
@@ -24,7 +26,7 @@ nmcli con add type wifi ifname "${IFACE}" con-name "${CON_NAME}" \
     autoconnect yes ssid "${SSID}"
 nmcli con modify "${CON_NAME}" \
     802-11-wireless.mode ap \
-    802-11-wireless.band bg \
+    802-11-wireless.band "${BAND}" \
     wifi-sec.key-mgmt wpa-psk \
     wifi-sec.psk "${PASS}" \
     ipv4.method shared \
